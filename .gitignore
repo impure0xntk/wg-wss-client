@@ -32,3 +32,10 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# wg-wss-client binaries and real configs (secrets)
+wg-wss-client
+wg-tcp-bridge
+muse-vpn
+*.conf
+!wg0.example.conf
