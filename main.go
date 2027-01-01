@@ -280,7 +280,26 @@ func keyHex(b64 string) (string, error) {
 	return hex.EncodeToString(raw), nil
 }
 
-// ---- SOCKS5 ----------------------------------------------------------------
+// Destination restriction for the proxy: only addresses inside the
+// WireGuard AllowedIPs, and only these ports when set.
+var (
+	allowPrefixes []netip.Prefix
+	allowPorts    map[int]bool
+)
+
+func destAllowed(ip netip.Addr, port int) bool {
+	if len(allowPorts) > 0 && !allowPorts[port] {
+		return false
+	}
+	for _, p := range allowPrefixes {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return len(allowPrefixes) == 0
+}
+
+// ---- SOCKS5 / HTTP CONNECT ----------------------------------------------------------------
 
 func serveSOCKS(ln net.Listener, tnet *netstack.Net) {
 	for {
@@ -288,49 +307,58 @@ func serveSOCKS(ln net.Listener, tnet *netstack.Net) {
 		if err != nil {
 			return
 		}
-		go handleSOCKS(c, tnet)
+		go handleProxy(c, tnet)
 	}
 }
 
-func handleSOCKS(c net.Conn, tnet *netstack.Net) {
+func handleProxy(c net.Conn, tnet *netstack.Net) {
 	defer c.Close()
-	buf := make([]byte, 512)
-	if _, err := io.ReadFull(c, buf[:2]); err != nil || buf[0] != 5 {
+	br := bufio.NewReader(c)
+	first, err := br.Peek(1)
+	if err != nil {
 		return
 	}
-	if _, err := io.ReadFull(c, buf[:int(buf[1])]); err != nil {
+	if first[0] != 5 {
+		handleHTTPConnect(c, br, tnet)
+		return
+	}
+	buf := make([]byte, 512)
+	if _, err := io.ReadFull(br, buf[:2]); err != nil || buf[0] != 5 {
+		return
+	}
+	if _, err := io.ReadFull(br, buf[:int(buf[1])]); err != nil {
 		return
 	}
 	c.Write([]byte{5, 0})
-	if _, err := io.ReadFull(c, buf[:4]); err != nil || buf[1] != 1 { // CONNECT only
+	if _, err := io.ReadFull(br, buf[:4]); err != nil || buf[1] != 1 { // CONNECT only
 		c.Write([]byte{5, 7, 0, 1, 0, 0, 0, 0, 0, 0})
 		return
 	}
 	var host string
 	switch buf[3] {
 	case 1:
-		if _, err := io.ReadFull(c, buf[:4]); err != nil {
+		if _, err := io.ReadFull(br, buf[:4]); err != nil {
 			return
 		}
 		host = net.IP(buf[:4]).String()
 	case 3:
-		if _, err := io.ReadFull(c, buf[:1]); err != nil {
+		if _, err := io.ReadFull(br, buf[:1]); err != nil {
 			return
 		}
 		n := int(buf[0])
-		if _, err := io.ReadFull(c, buf[:n]); err != nil {
+		if _, err := io.ReadFull(br, buf[:n]); err != nil {
 			return
 		}
 		host = string(buf[:n])
 	case 4:
-		if _, err := io.ReadFull(c, buf[:16]); err != nil {
+		if _, err := io.ReadFull(br, buf[:16]); err != nil {
 			return
 		}
 		host = net.IP(buf[:16]).String()
 	default:
 		return
 	}
-	if _, err := io.ReadFull(c, buf[:2]); err != nil {
+	if _, err := io.ReadFull(br, buf[:2]); err != nil {
 		return
 	}
 	port := binary.BigEndian.Uint16(buf[:2])
@@ -348,6 +376,11 @@ func handleSOCKS(c net.Conn, tnet *netstack.Net) {
 		}
 		target = addrs[0]
 	}
+	if ip, err := netip.ParseAddr(target); err != nil || !destAllowed(ip, int(port)) {
+		log.Printf("proxy: denied %s:%d", target, port)
+		c.Write([]byte{5, 2, 0, 1, 0, 0, 0, 0, 0, 0})
+		return
+	}
 	up, err := tnet.Dial("tcp", net.JoinHostPort(target, strconv.Itoa(int(port))))
 	if err != nil {
 		log.Printf("socks: dial %s:%d: %v", target, port, err)
@@ -356,13 +389,76 @@ func handleSOCKS(c net.Conn, tnet *netstack.Net) {
 	}
 	defer up.Close()
 	c.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
-	go io.Copy(up, c)
+	go io.Copy(up, br)
+	io.Copy(c, up)
+}
+
+func handleHTTPConnect(c net.Conn, br *bufio.Reader, tnet *netstack.Net) {
+	line, err := br.ReadString('\n')
+	if err != nil {
+		return
+	}
+	parts := strings.Fields(line)
+	if len(parts) < 2 || parts[0] != "CONNECT" {
+		c.Write([]byte("HTTP/1.1 405 Method Not Allowed\r\n\r\n"))
+		return
+	}
+	for { // drain headers
+		h, err := br.ReadString('\n')
+		if err != nil || h == "\r\n" || h == "\n" {
+			break
+		}
+	}
+	host, portStr, err := net.SplitHostPort(parts[1])
+	if err != nil {
+		c.Write([]byte("HTTP/1.1 400 Bad Request\r\n\r\n"))
+		return
+	}
+	port, _ := strconv.Atoi(portStr)
+	target := host
+	if net.ParseIP(host) == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		addrs, err := tnet.LookupContextHost(ctx, host)
+		cancel()
+		if err != nil || len(addrs) == 0 {
+			c.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
+			return
+		}
+		target = addrs[0]
+	}
+	if ip, err := netip.ParseAddr(target); err != nil || !destAllowed(ip, port) {
+		c.Write([]byte("HTTP/1.1 403 Forbidden\r\n\r\n"))
+		return
+	}
+	up, err := tnet.Dial("tcp", net.JoinHostPort(target, portStr))
+	if err != nil {
+		c.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
+		return
+	}
+	defer up.Close()
+	c.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+	go io.Copy(up, br)
 	io.Copy(c, up)
 }
 
 // ---- main ------------------------------------------------------------------
 
-func run(cfg *config, bridgeAddr, socksAddr string) error {
+func run(cfg *config, bridgeAddr, socksAddr, allowPortsFlag string) error {
+	for _, a := range cfg.AllowedIPs {
+		if p, err := netip.ParsePrefix(a); err == nil {
+			allowPrefixes = append(allowPrefixes, p)
+		}
+	}
+	if allowPortsFlag != "" {
+		allowPorts = map[int]bool{}
+		for _, p := range strings.Split(allowPortsFlag, ",") {
+			n, err := strconv.Atoi(strings.TrimSpace(p))
+			if err != nil {
+				return err
+			}
+			allowPorts[n] = true
+		}
+	}
 	privHex, err := keyHex(cfg.PrivateKey)
 	if err != nil {
 		return err
@@ -410,11 +506,12 @@ func main() {
 	cfgPath := flag.String("config", "wg0.conf", "wg-quick style config file")
 	bridge := flag.String("bridge", "127.0.0.1:51821",
 		"framed-TCP bridge address (local wstunnel client listener)")
-	socks := flag.String("socks", "127.0.0.1:1080", "SOCKS5 listen address")
+	socks := flag.String("socks", "127.0.0.1:1080", "SOCKS5/HTTP CONNECT listen address")
+	ports := flag.String("allow-ports", "", "comma-separated destination ports to allow (default: all)")
 	flag.Parse()
 	cfg, err := loadConfig(*cfgPath)
 	if err != nil {
 		log.Fatal(err)
 	}
-	log.Fatal(run(cfg, *bridge, *socks))
+	log.Fatal(run(cfg, *bridge, *socks, *ports))
 }
