@@ -46,6 +46,7 @@ func (e tcpEndpoint) SrcIP() netip.Addr   { return netip.Addr{} }
 type tcpBind struct {
 	addr string
 	mu   sync.Mutex
+	wmu  sync.Mutex // serializes frame writes; held without mu
 	c    net.Conn
 	r    *bufio.Reader
 	pkts chan []byte
@@ -65,8 +66,13 @@ func (b *tcpBind) dialLocked() error {
 	return nil
 }
 
-func (b *tcpBind) resetLocked() {
-	if b.c != nil {
+// resetIf closes c only if it is still the current connection. A reader
+// or writer that failed on an old connection must not tear down a newer
+// connection another goroutine has already dialed in its place.
+func (b *tcpBind) resetIf(c net.Conn) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.c == c {
 		b.c.Close()
 		b.c, b.r = nil, nil
 	}
@@ -102,7 +108,7 @@ func (b *tcpBind) reader() {
 	for {
 		b.mu.Lock()
 		err := b.dialLocked()
-		r := b.r
+		c, r := b.c, b.r
 		b.mu.Unlock()
 		if err != nil {
 			time.Sleep(2 * time.Second)
@@ -110,9 +116,7 @@ func (b *tcpBind) reader() {
 		}
 		n, err := readFrame(r, buf)
 		if err != nil {
-			b.mu.Lock()
-			b.resetLocked()
-			b.mu.Unlock()
+			b.resetIf(c)
 			continue
 		}
 		pkt := append([]byte(nil), buf[:n]...)
@@ -156,14 +160,22 @@ func (b *tcpBind) SetMark(uint32) error { return nil }
 func (b *tcpBind) BatchSize() int       { return 1 }
 
 func (b *tcpBind) Send(bufs [][]byte, ep conn.Endpoint) error {
+	// wmu serializes writers so frames never interleave; mu is released
+	// before writing so a stalled stream cannot block the reader's
+	// reconnect path. The write deadline bounds that stall.
+	b.wmu.Lock()
+	defer b.wmu.Unlock()
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if err := b.dialLocked(); err != nil {
+	err := b.dialLocked()
+	c := b.c
+	b.mu.Unlock()
+	if err != nil {
 		return err
 	}
+	c.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	for _, pkt := range bufs {
-		if err := writeFrame(b.c, pkt); err != nil {
-			b.resetLocked()
+		if err := writeFrame(c, pkt); err != nil {
+			b.resetIf(c)
 			return err
 		}
 	}
@@ -296,7 +308,39 @@ func destAllowed(ip netip.Addr, port int) bool {
 			return true
 		}
 	}
-	return len(allowPrefixes) == 0
+	return false // fail closed: no parsed AllowedIPs means no destinations
+}
+
+// parseAllowPrefixes parses AllowedIPs entries for the proxy restriction.
+// A bare address means a host route; anything else unparsable is an error
+// rather than silently widening or narrowing the restriction.
+func parseAllowPrefixes(allowed []string) ([]netip.Prefix, error) {
+	var prefixes []netip.Prefix
+	for _, a := range allowed {
+		if p, err := netip.ParsePrefix(a); err == nil {
+			prefixes = append(prefixes, p.Masked())
+		} else if addr, err := netip.ParseAddr(a); err == nil {
+			prefixes = append(prefixes, netip.PrefixFrom(addr, addr.BitLen()))
+		} else {
+			return nil, fmt.Errorf("bad AllowedIPs entry: %s", a)
+		}
+	}
+	if len(prefixes) == 0 {
+		return nil, fmt.Errorf("AllowedIPs must not be empty")
+	}
+	return prefixes, nil
+}
+
+// chooseTarget picks the first resolved address the proxy may dial, so a
+// name answering with an out-of-AllowedIPs address first (e.g. an AAAA
+// record ahead of the tunnel's A record) does not break the connection.
+func chooseTarget(addrs []string, port int) (string, bool) {
+	for _, a := range addrs {
+		if ip, err := netip.ParseAddr(a); err == nil && destAllowed(ip, port) {
+			return a, true
+		}
+	}
+	return "", false
 }
 
 // ---- SOCKS5 / HTTP CONNECT ----------------------------------------------------------------
@@ -374,7 +418,13 @@ func handleProxy(c net.Conn, tnet *netstack.Net) {
 			c.Write([]byte{5, 4, 0, 1, 0, 0, 0, 0, 0, 0})
 			return
 		}
-		target = addrs[0]
+		chosen, ok := chooseTarget(addrs, int(port))
+		if !ok {
+			log.Printf("proxy: denied %s (%v):%d", host, addrs, port)
+			c.Write([]byte{5, 2, 0, 1, 0, 0, 0, 0, 0, 0})
+			return
+		}
+		target = chosen
 	}
 	if ip, err := netip.ParseAddr(target); err != nil || !destAllowed(ip, int(port)) {
 		log.Printf("proxy: denied %s:%d", target, port)
@@ -424,7 +474,12 @@ func handleHTTPConnect(c net.Conn, br *bufio.Reader, tnet *netstack.Net) {
 			c.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
 			return
 		}
-		target = addrs[0]
+		chosen, ok := chooseTarget(addrs, port)
+		if !ok {
+			c.Write([]byte("HTTP/1.1 403 Forbidden\r\n\r\n"))
+			return
+		}
+		target = chosen
 	}
 	if ip, err := netip.ParseAddr(target); err != nil || !destAllowed(ip, port) {
 		c.Write([]byte("HTTP/1.1 403 Forbidden\r\n\r\n"))
@@ -444,11 +499,11 @@ func handleHTTPConnect(c net.Conn, br *bufio.Reader, tnet *netstack.Net) {
 // ---- main ------------------------------------------------------------------
 
 func run(cfg *config, bridgeAddr, socksAddr, allowPortsFlag string) error {
-	for _, a := range cfg.AllowedIPs {
-		if p, err := netip.ParsePrefix(a); err == nil {
-			allowPrefixes = append(allowPrefixes, p)
-		}
+	prefixes, err := parseAllowPrefixes(cfg.AllowedIPs)
+	if err != nil {
+		return err
 	}
+	allowPrefixes = prefixes
 	if allowPortsFlag != "" {
 		allowPorts = map[int]bool{}
 		for _, p := range strings.Split(allowPortsFlag, ",") {

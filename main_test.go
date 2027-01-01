@@ -281,3 +281,55 @@ func writeTemp(t *testing.T, s string) string {
 	f.Close()
 	return f.Name()
 }
+
+func TestResetIfKeepsReplacementConn(t *testing.T) {
+	oldClient, oldServer := net.Pipe()
+	newClient, newServer := net.Pipe()
+	defer oldServer.Close()
+	defer newServer.Close()
+	defer newClient.Close()
+	b := &tcpBind{c: newClient}
+	b.resetIf(oldClient) // failure on the old conn must not kill the new one
+	if b.c != newClient {
+		t.Fatal("resetIf closed the replacement connection")
+	}
+	b.resetIf(newClient)
+	if b.c != nil {
+		t.Fatal("resetIf did not clear the current connection")
+	}
+	oldClient.Close()
+}
+
+func TestParseAllowPrefixesFailClosed(t *testing.T) {
+	prefixes, err := parseAllowPrefixes([]string{"10.99.0.1", "fd00::1", "10.0.0.0/8"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(prefixes) != 3 || prefixes[0].Bits() != 32 || prefixes[1].Bits() != 128 {
+		t.Fatalf("bare addresses must become host routes: %v", prefixes)
+	}
+	if _, err := parseAllowPrefixes([]string{"not-an-ip"}); err == nil {
+		t.Fatal("unparsable AllowedIPs entry must be an error")
+	}
+	if _, err := parseAllowPrefixes(nil); err == nil {
+		t.Fatal("empty AllowedIPs must be an error")
+	}
+}
+
+func TestChooseTargetSkipsDisallowed(t *testing.T) {
+	savedPrefixes, savedPorts := allowPrefixes, allowPorts
+	defer func() { allowPrefixes, allowPorts = savedPrefixes, savedPorts }()
+	allowPrefixes, _ = parseAllowPrefixes([]string{"10.99.0.1/32"})
+	allowPorts = map[int]bool{443: true}
+	got, ok := chooseTarget([]string{"2606:4700::6810:85e5", "10.99.0.1"}, 443)
+	if !ok || got != "10.99.0.1" {
+		t.Fatalf("chooseTarget = %q, %v", got, ok)
+	}
+	if _, ok := chooseTarget([]string{"10.99.0.1"}, 22); ok {
+		t.Fatal("disallowed port must not be chosen")
+	}
+	allowPrefixes = nil
+	if destAllowed(netip.MustParseAddr("10.99.0.1"), 443) {
+		t.Fatal("destAllowed must fail closed with no prefixes")
+	}
+}
